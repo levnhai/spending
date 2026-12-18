@@ -1,16 +1,25 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 import { Sidebar } from '@/widgets/navigation/Sidebar';
 import { BottomNav } from '@/widgets/navigation/BottomNav';
 import { useUserStore, isTokenExpired } from '@/entities/user/useUserStore';
 import { APP_NAVIGATION_ITEMS } from '@/shared/config/navigation.config';
 import { AuthPageView } from '@/views/auth/AuthPageView';
-import { AddTransactionModal } from '@/features/add-transaction/AddTransactionModal';
-import { AddEditOrderModal } from '@/features/order-management';
 import { PwaRegister } from '@/shared/ui/PwaRegister';
 import { DevToolsGuard } from '@/shared/ui/DevToolsGuard';
+
+const AddTransactionModal = dynamic(
+  () => import('@/features/add-transaction/AddTransactionModal').then((m) => m.AddTransactionModal),
+  { ssr: false },
+);
+
+const AddEditOrderModal = dynamic(
+  () => import('@/features/order-management').then((m) => m.AddEditOrderModal),
+  { ssr: false },
+);
 
 export function ClientLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
@@ -19,6 +28,7 @@ export function ClientLayout({ children }: { children: React.ReactNode }) {
   const [mounted, setMounted] = useState(false);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
   const [isAddOrderOpen, setIsAddOrderOpen] = useState(false);
+  const [contentKey, setContentKey] = useState(0);
 
   const userRole = role || user?.role || 'PERSONAL';
 
@@ -89,25 +99,43 @@ export function ClientLayout({ children }: { children: React.ReactNode }) {
       <PwaRegister />
       <Sidebar />
 
-      <div className="flex-1 flex flex-col min-w-0">
+      <div key={contentKey} className="flex-1 flex flex-col min-w-0">
         {children}
       </div>
 
       <BottomNav onOpenQuickAdd={handleOpenBottomAdd} />
 
-      {/* Modal Thêm Giao Dịch (Chế độ Cá Nhân) */}
-      <AddTransactionModal
-        isOpen={isQuickAddOpen}
-        onClose={() => setIsQuickAddOpen(false)}
-        onSuccess={() => window.location.reload()}
-      />
+      {/* Modal Thêm Giao Dịch (Chế độ Cá Nhân) - chỉ tải và mount khi mở */}
+      {isQuickAddOpen && (
+        <AddTransactionModal
+          isOpen={isQuickAddOpen}
+          onClose={() => setIsQuickAddOpen(false)}
+          onSuccess={() => {
+            const event = new CustomEvent('app:data-updated', {
+              detail: { type: 'transaction' },
+              cancelable: true,
+            });
+            const handled = !window.dispatchEvent(event);
+            if (!handled) setContentKey((k) => k + 1);
+          }}
+        />
+      )}
 
-      {/* Modal Thêm Đơn Hàng Mới (Chế độ Bán Hàng) */}
-      <AddEditOrderModal
-        isOpen={isAddOrderOpen}
-        onClose={() => setIsAddOrderOpen(false)}
-        onSuccess={() => window.location.reload()}
-      />
+      {/* Modal Thêm Đơn Hàng Mới (Chế độ Bán Hàng) - chỉ tải và mount khi mở */}
+      {isAddOrderOpen && (
+        <AddEditOrderModal
+          isOpen={isAddOrderOpen}
+          onClose={() => setIsAddOrderOpen(false)}
+          onSuccess={() => {
+            const event = new CustomEvent('app:data-updated', {
+              detail: { type: 'order' },
+              cancelable: true,
+            });
+            const handled = !window.dispatchEvent(event);
+            if (!handled) setContentKey((k) => k + 1);
+          }}
+        />
+      )}
     </>
   );
 }

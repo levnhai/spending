@@ -136,6 +136,20 @@ export const OrdersPageView: React.FC = () => {
     fetchStats();
   }, [fetchFirstPage, fetchStats]);
 
+  // Tự động làm mới danh sách khi thêm đơn từ BottomNav (không cần reload trang)
+  useEffect(() => {
+    const handleDataUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ type?: string }>).detail;
+      if (!detail?.type || detail.type === 'order') {
+        e.preventDefault();
+        fetchFirstPage();
+        fetchStats();
+      }
+    };
+    window.addEventListener('app:data-updated', handleDataUpdated);
+    return () => window.removeEventListener('app:data-updated', handleDataUpdated);
+  }, [fetchFirstPage, fetchStats]);
+
   const handleCreateNew = () => {
     setOrderToEdit(null);
     setIsModalOpen(true);

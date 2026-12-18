@@ -1,4 +1,3 @@
-import jsPDF from 'jspdf';
 import { Order } from '@/entities/order';
 import { formatVND } from '@/shared/lib/formatters';
 import { getFullImageUrl } from '@/shared/lib/uploadApi';
@@ -34,27 +33,52 @@ export function cleanProductNote(note?: string): string {
   return cleaned;
 }
 
-// Helper chuyển Blob sang Base64 Data URL
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve(reader.result as string);
-    reader.onerror = reject;
-    reader.readAsDataURL(blob);
-  });
-}
+const IMAGE_CACHE_MAX_SIZE = 100;
+const imageCache = new Map<string, Promise<HTMLImageElement | null>>();
 
-function createImageElement(src: string): Promise<HTMLImageElement | null> {
+function createImageElement(src: string, timeoutMs = 8000): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+    let settled = false;
+
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
     img.src = src;
   });
 }
 
-// Tải ảnh an toàn (Base64) để vẽ lên canvas 100% không bị lỗi CORS hay Tainted Canvas
+async function fetchImageViaProxy(fullUrl: string): Promise<HTMLImageElement | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const proxyUrl = `/api/proxy-image?url=${encodeURIComponent(fullUrl)}`;
+    const res = await fetch(proxyUrl, { signal: controller.signal });
+    if (!res.ok) return null;
+
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      return await createImageElement(objectUrl, 5000);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Tải ảnh nhanh (tận dụng browser cache + cache in-memory) và fallback qua proxy khi bị CORS
 async function loadSafeImage(url?: string): Promise<HTMLImageElement | null> {
   if (!url) return null;
   const fullUrl = getFullImageUrl(url);
@@ -65,35 +89,29 @@ async function loadSafeImage(url?: string): Promise<HTMLImageElement | null> {
     return createImageElement(fullUrl);
   }
 
-  // 2. Thử fetch trực tiếp với query timestamp để bypass HTTP Disk Cache của trình duyệt
-  try {
-    const sep = fullUrl.includes('?') ? '&' : '?';
-    const directUrl = `${fullUrl}${sep}t=${Date.now()}`;
-    const res = await fetch(directUrl, { mode: 'cors' });
-    if (res.ok) {
-      const blob = await res.blob();
-      const dataUrl = await blobToDataUrl(blob);
-      return await createImageElement(dataUrl);
-    }
-  } catch {
-    // Tiếp tục thử cách qua proxy
-  }
+  const cached = imageCache.get(fullUrl);
+  if (cached) return cached;
 
-  // 3. Nếu fetch trực tiếp bị chặn CORS (ảnh từ domain ngoài hoặc Cloudinary cache), dùng API proxy
-  try {
-    const proxyUrl = `/api/proxy-image?url=${encodeURIComponent(fullUrl)}`;
-    const res = await fetch(proxyUrl);
-    if (res.ok) {
-      const blob = await res.blob();
-      const dataUrl = await blobToDataUrl(blob);
-      return await createImageElement(dataUrl);
-    }
-  } catch {
-    // Tiếp tục fallback
-  }
+  const loadPromise = (async () => {
+    // 2. Ưu tiên tải trực tiếp qua Image (ăn ngay HTTP cache từ modal preview nếu server cho CORS)
+    const directImg = await createImageElement(fullUrl, 6000);
+    if (directImg) return directImg;
 
-  // 4. Fallback cuối cùng: tải qua Image với crossOrigin anonymous
-  return createImageElement(fullUrl);
+    // 3. Fallback qua API proxy (dùng ObjectURL thay vì Base64 để nhanh và tiết kiệm RAM)
+    return fetchImageViaProxy(fullUrl);
+  })();
+
+  if (imageCache.size >= IMAGE_CACHE_MAX_SIZE) {
+    const firstKey = imageCache.keys().next().value;
+    if (firstKey) imageCache.delete(firstKey);
+  }
+  imageCache.set(fullUrl, loadPromise);
+
+  const result = await loadPromise;
+  if (!result) {
+    imageCache.delete(fullUrl);
+  }
+  return result;
 }
 
 function drawRoundedRect(
@@ -453,17 +471,31 @@ export async function exportOrdersPdf(options: ExportPdfOptions): Promise<void> 
   const { customerInfo, orders, fileName } = options;
   if (orders.length === 0) return;
 
-  let canvas: HTMLCanvasElement;
-  let imgData: string;
+  // Tải động jsPDF song song với render canvas để không làm nặng initial bundle
+  const [{ default: jsPDF }, renderedCanvas] = await Promise.all([
+    import('jspdf'),
+    renderReceiptToCanvas(options, true),
+  ]);
+
+  let canvas = renderedCanvas;
+  const pdfWidth = 210;
+  const pdfHeight = 297;
+  const pageHeightPx = Math.floor((canvas.width * pdfHeight) / pdfWidth);
+
+  let singlePageImgData: string | null = null;
   try {
-    // Thử render có ảnh sản phẩm và lấy dataURL
-    canvas = await renderReceiptToCanvas(options, true);
-    imgData = canvas.toDataURL('image/png');
+    if (canvas.height <= pageHeightPx) {
+      singlePageImgData = canvas.toDataURL('image/jpeg', 0.9);
+    } else {
+      // Kiểm tra canvas không bị tainted trước khi cắt trang
+      canvas.toDataURL('image/jpeg', 0.1);
+    }
   } catch (err) {
     console.warn('Lỗi khi render PDF có ảnh, fallback sang bản không ảnh:', err);
-    // Nếu có lỗi do ảnh bảo mật (tainted), vẽ lại không có ảnh để luôn xuất được PDF thành công
     canvas = await renderReceiptToCanvas(options, false);
-    imgData = canvas.toDataURL('image/png');
+    if (canvas.height <= pageHeightPx) {
+      singlePageImgData = canvas.toDataURL('image/jpeg', 0.9);
+    }
   }
 
   // Khổ giấy chuẩn A4 (210mm x 297mm)
@@ -471,26 +503,49 @@ export async function exportOrdersPdf(options: ExportPdfOptions): Promise<void> 
     orientation: 'portrait',
     unit: 'mm',
     format: 'a4',
+    compress: true,
   });
 
-  const pdfWidth = 210;
-  const pdfHeight = 297;
-  const imgWidth = pdfWidth;
-  const imgHeight = (canvas.height * pdfWidth) / canvas.width;
+  if (singlePageImgData) {
+    // Chỉ 1 trang A4: xuất trực tiếp sang JPEG (nhẹ và nhanh hơn PNG nhiều lần)
+    const imgHeight = (canvas.height * pdfWidth) / canvas.width;
+    pdf.addImage(singlePageImgData, 'JPEG', 0, 0, pdfWidth, imgHeight, undefined, 'FAST');
+  } else {
+    // Nhiều trang A4: cắt canvas theo từng trang để không nhúng lặp lại cả ảnh lớn
+    const sliceCanvas = document.createElement('canvas');
+    sliceCanvas.width = canvas.width;
+    const sliceCtx = sliceCanvas.getContext('2d');
+    if (!sliceCtx) throw new Error('Không thể tạo context 2D cho trang PDF');
 
-  let heightLeft = imgHeight;
-  let position = 0;
+    let offsetY = 0;
+    let pageIndex = 0;
 
-  // Trang 1
-  pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight, undefined, 'FAST');
-  heightLeft -= pdfHeight;
+    while (offsetY < canvas.height) {
+      const currentSliceHeight = Math.min(pageHeightPx, canvas.height - offsetY);
+      sliceCanvas.height = currentSliceHeight;
 
-  // Nếu nhiều hơn 1 trang A4 thì tự thêm trang
-  while (heightLeft > 0) {
-    position -= pdfHeight;
-    pdf.addPage();
-    pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight, undefined, 'FAST');
-    heightLeft -= pdfHeight;
+      sliceCtx.fillStyle = '#ffffff';
+      sliceCtx.fillRect(0, 0, sliceCanvas.width, currentSliceHeight);
+      sliceCtx.drawImage(
+        canvas,
+        0,
+        offsetY,
+        canvas.width,
+        currentSliceHeight,
+        0,
+        0,
+        canvas.width,
+        currentSliceHeight,
+      );
+
+      if (pageIndex > 0) pdf.addPage();
+      const sliceImgHeightMm = (currentSliceHeight * pdfWidth) / canvas.width;
+      const sliceData = sliceCanvas.toDataURL('image/jpeg', 0.9);
+      pdf.addImage(sliceData, 'JPEG', 0, 0, pdfWidth, sliceImgHeightMm, undefined, 'FAST');
+
+      offsetY += currentSliceHeight;
+      pageIndex += 1;
+    }
   }
 
   const now = new Date();
